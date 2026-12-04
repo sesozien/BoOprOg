@@ -43,6 +43,7 @@ type IncomingDraft = {
 type CropBox = { x: number; y: number; width: number; height: number };
 
 const CATALOG_KEY = 'bo0_mobile_catalog_v1';
+const INCOMING_DRAFTS_KEY = 'bo0_mobile_incoming_drafts_v1';
 const RED = '#e3484d';
 const BG = '#101217';
 const PANEL = '#191c24';
@@ -62,16 +63,27 @@ export default function App() {
   const [sourceSize, setSourceSize] = useState({ width: 1000, height: 1000 });
   const [busy, setBusy] = useState(false);
   const [incomingDrafts, setIncomingDrafts] = useState<IncomingDraft[]>([]);
+  const [incomingDraftsHydrated, setIncomingDraftsHydrated] = useState(false);
   const [shareSignature, setShareSignature] = useState('');
   const { resolvedSharedPayloads, clearSharedPayloads } = useIncomingShare();
 
   useEffect(() => {
-    AsyncStorage.getItem(CATALOG_KEY).then((value) => {
-      if (value) setProducts(JSON.parse(value));
-    });
+    Promise.all([AsyncStorage.getItem(CATALOG_KEY), AsyncStorage.getItem(INCOMING_DRAFTS_KEY)])
+      .then(([catalogValue, draftsValue]) => {
+        if (catalogValue) setProducts(JSON.parse(catalogValue));
+        if (draftsValue) setIncomingDrafts(JSON.parse(draftsValue));
+      })
+      .catch(() => Alert.alert('تعذر استعادة البيانات', 'سيستمر التطبيق ويمكنك إدخال البيانات من جديد.'))
+      .finally(() => setIncomingDraftsHydrated(true));
   }, []);
 
   useEffect(() => {
+    if (!incomingDraftsHydrated) return;
+    AsyncStorage.setItem(INCOMING_DRAFTS_KEY, JSON.stringify(incomingDrafts)).catch(() => undefined);
+  }, [incomingDrafts, incomingDraftsHydrated]);
+
+  useEffect(() => {
+    if (!incomingDraftsHydrated) return;
     const sharedImages = resolvedSharedPayloads.filter((payload) => payload.contentType === 'image' && payload.contentUri);
     const signature = sharedImages.map((payload) => payload.contentUri).join('|');
     if (!sharedImages.length || signature === shareSignature) return;
@@ -92,10 +104,10 @@ export default function App() {
         notes: '',
       };
     })).then((drafts) => {
-      setIncomingDrafts(drafts);
+      setIncomingDrafts((current) => [...current, ...drafts]);
       setTab('catalog');
     }).catch(() => Alert.alert('تعذر استقبال الصور', 'جرّب المشاركة مرة أخرى من المعرض أو واتساب.')).finally(() => setBusy(false));
-  }, [resolvedSharedPayloads, shareSignature]);
+  }, [resolvedSharedPayloads, shareSignature, incomingDraftsHydrated]);
 
   const persist = async (next: Product[]) => {
     setProducts(next);
@@ -163,9 +175,11 @@ export default function App() {
     }));
     await persist([...additions, ...products]);
     const skipped = valid.length - additions.length;
-    setIncomingDrafts([]);
+    const incomplete = incomingDrafts.filter((draft) => !draft.name.trim());
+    setIncomingDrafts(incomplete);
     clearSharedPayloads();
-    Alert.alert('تم الحفظ', `تمت إضافة ${additions.length} صور${skipped ? ` وتخطي ${skipped} مكرر` : ''} إلى الكتالوج.`);
+    await AsyncStorage.setItem(INCOMING_DRAFTS_KEY, JSON.stringify(incomplete));
+    Alert.alert('تم الحفظ', `تمت إضافة ${additions.length} صور${skipped ? ` وتخطي ${skipped} مكرر` : ''}${incomplete.length ? ` وبقاء ${incomplete.length} مسودة ناقصة` : ''} إلى الكتالوج.`);
   };
 
   const applyCrop = async () => {
@@ -241,7 +255,7 @@ export default function App() {
       <StatusBar style="light" />
       <View style={styles.header}><View><Text style={styles.kicker}>Bo0 • Factory</Text><Text style={styles.title}>مصنع منتجك</Text></View><View style={styles.badge}><Text style={styles.badgeText}>{products.length} منتج</Text></View></View>
       <View style={styles.body}>
-        {tab === 'catalog' && <CatalogScreen {...{ products, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftNotes, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftNotes, chooseImage, addProduct, toggleApproved, deleteProduct, exportPdf, busy, setTab }} />}
+        {tab === 'catalog' && <CatalogScreen {...{ products, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftNotes, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftNotes, chooseImage, addProduct, toggleApproved, deleteProduct, exportPdf, busy, setTab }} />}
         {tab === 'crop' && <CropScreen {...{ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, chooseImage, applyCrop, busy }} />}
         {tab === 'settings' && <SettingsScreen products={products} />}
       </View>
@@ -279,7 +293,7 @@ function CatalogScreen(props: any) {
 function IncomingBatchPanel({ incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming }: any) {
   return <View style={styles.incomingPanel}>
     <View style={styles.rowBetween}><Text style={styles.panelTitle}>📥 صور وصلت من المشاركة ({incomingDrafts.length})</Text><Pressable onPress={dismissIncoming}><Text style={styles.delete}>إلغاء</Text></Pressable></View>
-    <Text style={styles.helper}>املأ بيانات كل صورة على حدة، ثم اضغط حفظ الكل لإضافتها كصفوف مستقلة.</Text>
+    <Text style={styles.helper}>املأ بيانات كل صورة على حدة. البيانات والصور تحفظ تلقائيًا، وتظل موجودة حتى لو خرجت من التطبيق، ثم اضغط حفظ الكل لإضافتها كصفوف مستقلة.</Text>
     {incomingDrafts.map((draft: IncomingDraft, index: number) => <View style={styles.incomingCard} key={draft.id}>
       <View style={styles.incomingHeader}><Image source={{ uri: draft.imageUri }} style={styles.incomingImage} /><Text style={styles.incomingTitle}>الصورة {index + 1}</Text></View>
       <TextInput style={styles.input} placeholder="اسم المنتج / العنوان" placeholderTextColor="#73798a" value={draft.name} onChangeText={(value) => updateIncomingDraft(draft.id, 'name', value)} />
