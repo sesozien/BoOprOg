@@ -6,12 +6,14 @@ import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useIncomingShare } from 'expo-sharing';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Image,
+  PanResponder,
   Pressable,
   SafeAreaView,
+  Share,
   ScrollView,
   StyleSheet,
   Text,
@@ -58,6 +60,10 @@ export default function App() {
   const [draftPackCount, setDraftPackCount] = useState('1');
   const [draftNotes, setDraftNotes] = useState('');
   const [draftImage, setDraftImage] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('الكل');
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
   const [cropImage, setCropImage] = useState('');
   const [cropBox, setCropBox] = useState<CropBox>({ x: 0, y: 0, width: 1000, height: 1000 });
   const [sourceSize, setSourceSize] = useState({ width: 1000, height: 1000 });
@@ -66,6 +72,13 @@ export default function App() {
   const [incomingDraftsHydrated, setIncomingDraftsHydrated] = useState(false);
   const [shareSignature, setShareSignature] = useState('');
   const { resolvedSharedPayloads, clearSharedPayloads } = useIncomingShare();
+  const categories = useMemo(() => ['الكل', ...Array.from(new Set(products.map((item) => item.category || 'أخرى')))], [products]);
+  const visibleProducts = useMemo(() => products.filter((item) => {
+    const needle = searchQuery.trim().toLowerCase();
+    const matchesSearch = !needle || `${item.name} ${item.category || ''} ${item.notes}`.toLowerCase().includes(needle);
+    const matchesCategory = categoryFilter === 'الكل' || (item.category || 'أخرى') === categoryFilter;
+    return matchesSearch && matchesCategory;
+  }), [products, searchQuery, categoryFilter]);
 
   useEffect(() => {
     Promise.all([AsyncStorage.getItem(CATALOG_KEY), AsyncStorage.getItem(INCOMING_DRAFTS_KEY)])
@@ -132,24 +145,57 @@ export default function App() {
     }
   };
 
-  const addProduct = async () => {
+  const saveProduct = async () => {
     if (!draftName.trim() || !draftImage) {
       Alert.alert('بيانات ناقصة', 'اكتب اسم المنتج واختر صورته أولًا.');
       return;
     }
-    if (products.some((item) => item.name.trim().toLowerCase() === draftName.trim().toLowerCase())) {
+    if (products.some((item) => item.id !== editingId && item.name.trim().toLowerCase() === draftName.trim().toLowerCase())) {
       Alert.alert('المنتج موجود', 'يوجد منتج بنفس الاسم في الكتالوج.');
       return;
     }
-    const next = [{ id: Date.now().toString(), name: draftName.trim(), price: draftPrice.trim(), category: draftCategory.trim() || 'أخرى', packCount: draftPackCount.trim() || '1', notes: draftNotes.trim(), imageUri: draftImage, approved: false }, ...products];
+    const product = { id: editingId || Date.now().toString(), name: draftName.trim(), price: draftPrice.trim(), category: draftCategory.trim() || 'أخرى', packCount: draftPackCount.trim() || '1', notes: draftNotes.trim(), imageUri: draftImage, approved: editingId ? products.find((item) => item.id === editingId)?.approved || false : false };
+    const next = editingId ? products.map((item) => item.id === editingId ? product : item) : [product, ...products];
     await persist(next);
+    setEditingId(null);
     setDraftName('');
     setDraftPrice('');
     setDraftCategory('أخرى');
     setDraftPackCount('1');
     setDraftNotes('');
     setDraftImage('');
-    Alert.alert('تم الحفظ', 'أضيف المنتج إلى الكتالوج المحلي.');
+    Alert.alert('تم الحفظ', editingId ? 'تم تحديث بيانات المنتج.' : 'أضيف المنتج إلى الكتالوج المحلي.');
+  };
+
+  const editProduct = (item: Product) => {
+    setEditingId(item.id);
+    setDraftName(item.name);
+    setDraftPrice(item.price);
+    setDraftCategory(item.category || 'أخرى');
+    setDraftPackCount(item.packCount || '1');
+    setDraftNotes(item.notes);
+    setDraftImage(item.imageUri);
+    setTab('catalog');
+  };
+
+  const toggleSelected = (id: string) => setSelectedProductIds((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
+
+  const bulkApprove = async () => {
+    if (!selectedProductIds.length) return;
+    await persist(products.map((item) => selectedProductIds.includes(item.id) ? { ...item, approved: true } : item));
+    setSelectedProductIds([]);
+  };
+
+  const bulkDelete = () => {
+    if (!selectedProductIds.length) return;
+    Alert.alert('حذف المنتجات المحددة', `سيتم حذف ${selectedProductIds.length} منتجات.`, [
+      { text: 'إلغاء', style: 'cancel' },
+      { text: 'حذف', style: 'destructive', onPress: async () => { await persist(products.filter((item) => !selectedProductIds.includes(item.id))); setSelectedProductIds([]); } },
+    ]);
+  };
+
+  const shareProduct = async (item: Product) => {
+    await Share.share({ message: `${item.name}\nالسعر: ${item.price || 'عند الطلب'} جنيه\nالتصنيف: ${item.category || 'أخرى'}\n${item.notes || ''}\n\nBo0 Factory` });
   };
 
   const updateIncomingDraft = (id: string, field: keyof Omit<IncomingDraft, 'id' | 'imageUri'>, value: string) => {
@@ -211,7 +257,7 @@ export default function App() {
     });
   };
 
-  const exportPdf = async (approvedOnly = false) => {
+  const exportPdf = async (approvedOnly = false, tableMode = false) => {
     const list = approvedOnly ? products.filter((item) => item.approved) : products;
     if (!list.length) {
       Alert.alert('الكتالوج فارغ', 'أضف منتجًا واحدًا على الأقل.');
@@ -227,13 +273,44 @@ export default function App() {
         } catch {
           image = '';
         }
-        return `<article><div class="photo">${image}</div><h2>${escapeHtml(item.name)}</h2><strong>${escapeHtml(item.price || 'السعر عند الطلب')} جنيه</strong><p>${escapeHtml(item.notes)}</p></article>`;
+        return tableMode ? `<tr><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.category || 'أخرى')}</td><td>${escapeHtml(item.price || 'عند الطلب')}</td><td>${escapeHtml(item.packCount || '1')}</td><td>${escapeHtml(item.notes)}</td></tr>` : `<article><div class="photo">${image}</div><h2>${escapeHtml(item.name)}</h2><strong>${escapeHtml(item.price || 'السعر عند الطلب')} جنيه</strong><p>${escapeHtml(item.category || 'أخرى')} • ${escapeHtml(item.packCount || '1')} عبوة</p><p>${escapeHtml(item.notes)}</p></article>`;
       }));
-      const html = `<html dir="rtl"><head><meta charset="utf-8"><style>body{font-family:Arial;background:#fff;color:#171923;padding:20px}h1{color:#d94248;border-bottom:3px solid #d94248;padding-bottom:10px}main{display:flex;flex-wrap:wrap;gap:12px}article{width:46%;border:1px solid #ddd;border-radius:12px;padding:10px;margin-bottom:12px;box-sizing:border-box}.photo{height:170px;text-align:center}.photo img{max-width:100%;max-height:170px}h2{font-size:18px;margin:8px 0}strong{color:#d94248;font-size:17px}p{color:#555}</style></head><body><h1>كتالوج المنتجات</h1><main>${cards.join('')}</main></body></html>`;
+      const content = tableMode ? `<table><thead><tr><th>اسم المنتج</th><th>التصنيف</th><th>السعر</th><th>عدد العبوة</th><th>الملاحظات</th></tr></thead><tbody>${cards.join('')}</tbody></table>` : `<main>${cards.join('')}</main>`;
+      const html = `<html dir="rtl"><head><meta charset="utf-8"><style>body{font-family:Arial;background:#fff;color:#171923;padding:20px}h1{color:#d94248;border-bottom:3px solid #d94248;padding-bottom:10px}main{display:flex;flex-wrap:wrap;gap:12px}article{width:46%;border:1px solid #ddd;border-radius:12px;padding:10px;margin-bottom:12px;box-sizing:border-box}.photo{height:170px;text-align:center}.photo img{max-width:100%;max-height:170px}h2{font-size:18px;margin:8px 0}strong{color:#d94248;font-size:17px}p{color:#555}table{width:100%;border-collapse:collapse;margin-top:18px}th{background:#e3484d;color:#fff}td,th{border:1px solid #cfd3dc;padding:10px;text-align:right}tr:nth-child(even){background:#f5f6f8}</style></head><body><h1>${tableMode ? 'جدول كتالوج المنتجات' : 'كتالوج المنتجات'}</h1>${content}</body></html>`;
       const file = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', dialogTitle: 'مشاركة كتالوج المنتجات' });
     } catch {
       Alert.alert('تعذر إنشاء PDF', 'تأكد من وجود منتجات وصور محفوظة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportCsv = async () => {
+    if (!products.length) {
+      Alert.alert('الكتالوج فارغ', 'أضف منتجًا واحدًا على الأقل.');
+      return;
+    }
+    const rows = [['اسم المنتج', 'التصنيف', 'السعر', 'عدد العبوة', 'الملاحظات', 'معتمد'], ...products.map((item) => [item.name, item.category || 'أخرى', item.price, item.packCount || '1', item.notes, item.approved ? 'نعم' : 'لا'])];
+    const csv = '\uFEFF' + rows.map((row) => row.map((value) => `"${String(value || '').replace(/"/g, '""')}"`).join(',')).join('\n');
+    const uri = `${FileSystem.documentDirectory}booprog_catalog_${Date.now()}.csv`;
+    await FileSystem.writeAsStringAsync(uri, csv, { encoding: FileSystem.EncodingType.UTF8 });
+    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: 'text/csv', dialogTitle: 'مشاركة جدول الكتالوج' });
+  };
+
+  const exportInvoice = async () => {
+    if (!products.length) {
+      Alert.alert('الكتالوج فارغ', 'أضف منتجًا واحدًا على الأقل.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const rows = products.map((item, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.category || 'أخرى')}</td><td>${escapeHtml(item.packCount || '1')}</td><td>${escapeHtml(item.price || 'عند الطلب')}</td></tr>`).join('');
+      const html = `<html dir="rtl"><head><meta charset="utf-8"><style>body{font-family:Arial;color:#171923;padding:24px}h1{color:#d94248;margin-bottom:4px}.meta{color:#666;margin-bottom:18px}table{width:100%;border-collapse:collapse}th{background:#e3484d;color:#fff}td,th{border:1px solid #cfd3dc;padding:11px;text-align:right}tr:nth-child(even){background:#f5f6f8}.footer{margin-top:28px;border-top:2px solid #e3484d;padding-top:12px}</style></head><body><h1>فاتورة / قائمة منتجات</h1><div class="meta">Bo0 Factory • ${new Date().toLocaleDateString('ar-EG')}</div><table><thead><tr><th>#</th><th>اسم المنتج</th><th>التصنيف</th><th>العبوة</th><th>السعر</th></tr></thead><tbody>${rows}</tbody></table><div class="footer">ملاحظات: الأسعار والبيانات قابلة للتعديل من داخل التطبيق.</div></body></html>`;
+      const file = await Print.printToFileAsync({ html });
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', dialogTitle: 'مشاركة الفاتورة' });
+    } catch {
+      Alert.alert('تعذر إنشاء الفاتورة', 'حاول مرة أخرى بعد التأكد من وجود منتجات.');
     } finally {
       setBusy(false);
     }
@@ -253,9 +330,9 @@ export default function App() {
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
-      <View style={styles.header}><View><Text style={styles.kicker}>Bo0 • Factory</Text><Text style={styles.title}>مصنع منتجك</Text></View><View style={styles.badge}><Text style={styles.badgeText}>{products.length} منتج</Text></View></View>
+      <View style={styles.header}><View style={styles.brandBlock}><Image source={require('./assets/logo.png')} style={styles.brandLogo} /><View><Text style={styles.kicker}>Bo0 • Factory</Text><Text style={styles.title}>مصنع منتجك</Text></View></View><View style={styles.badge}><Text style={styles.badgeText}>{products.length} منتج</Text></View></View>
       <View style={styles.body}>
-        {tab === 'catalog' && <CatalogScreen {...{ products, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftNotes, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftNotes, chooseImage, addProduct, toggleApproved, deleteProduct, exportPdf, busy, setTab }} />}
+        {tab === 'catalog' && <CatalogScreen {...{ products, visibleProducts, categories, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftNotes, editingId, searchQuery, categoryFilter, selectedProductIds, setSearchQuery, setCategoryFilter, setEditingId, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftNotes, chooseImage, saveProduct, editProduct, toggleApproved, toggleSelected, bulkApprove, bulkDelete, deleteProduct, shareProduct, exportPdf, exportCsv, exportInvoice, busy, setTab }} />}
         {tab === 'crop' && <CropScreen {...{ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, chooseImage, applyCrop, busy }} />}
         {tab === 'settings' && <SettingsScreen products={products} />}
       </View>
@@ -273,20 +350,22 @@ function CatalogScreen(props: any) {
     <Text style={styles.sectionTitle}>الكتالوج المحلي</Text>
     <Text style={styles.helper}>شارك صورة أو عدة صور من أي تطبيق مع Bo0 Factory، وستظهر هنا كمسودة قبل الحفظ.</Text>
     {props.incomingDrafts.length > 0 && <IncomingBatchPanel {...props} />}
+    <View style={styles.statsRow}><View style={styles.stat}><Text style={styles.statNumber}>{props.products.length}</Text><Text style={styles.statLabel}>كل المنتجات</Text></View><View style={styles.stat}><Text style={styles.statNumber}>{props.products.filter((item: Product) => item.approved).length}</Text><Text style={styles.statLabel}>معتمد</Text></View><View style={styles.stat}><Text style={styles.statNumber}>{props.incomingDrafts.length}</Text><Text style={styles.statLabel}>مسودات</Text></View></View>
     <View style={styles.panel}>
-      <Text style={styles.panelTitle}>إضافة منتج سريع</Text>
+      <View style={styles.rowBetween}><Text style={styles.panelTitle}>{props.editingId ? 'تعديل المنتج' : 'إضافة منتج سريع'}</Text>{props.editingId && <Pressable onPress={() => props.setEditingId?.(null)}><Text style={styles.delete}>إلغاء التعديل</Text></Pressable>}</View>
       <Pressable style={styles.imagePicker} onPress={() => props.chooseImage(false)}>{props.draftImage ? <Image source={{ uri: props.draftImage }} style={styles.draftImage} /> : <><Text style={styles.plus}>＋</Text><Text style={styles.imagePickerText}>اختر صورة المنتج</Text></>}</Pressable>
       <TextInput style={styles.input} placeholder="اسم المنتج" placeholderTextColor="#73798a" value={props.draftName} onChangeText={props.setDraftName} />
-      <TextInput style={styles.input} placeholder="السعر" placeholderTextColor="#73798a" keyboardType="decimal-pad" value={props.draftPrice} onChangeText={props.setDraftPrice} />
+      <View style={styles.twoInputs}><TextInput style={[styles.input, styles.halfInput]} placeholder="السعر" placeholderTextColor="#73798a" keyboardType="decimal-pad" value={props.draftPrice} onChangeText={props.setDraftPrice} /><TextInput style={[styles.input, styles.halfInput]} placeholder="عدد العبوة" placeholderTextColor="#73798a" keyboardType="number-pad" value={props.draftPackCount} onChangeText={props.setDraftPackCount} /></View>
       <TextInput style={styles.input} placeholder="التصنيف" placeholderTextColor="#73798a" value={props.draftCategory} onChangeText={props.setDraftCategory} />
-      <TextInput style={styles.input} placeholder="عدد العبوة / الدستة" placeholderTextColor="#73798a" keyboardType="number-pad" value={props.draftPackCount} onChangeText={props.setDraftPackCount} />
       <TextInput style={[styles.input, styles.notes]} placeholder="المقاسات والألوان والخامة" placeholderTextColor="#73798a" multiline value={props.draftNotes} onChangeText={props.setDraftNotes} />
-      <Pressable style={styles.primary} onPress={props.addProduct}><Text style={styles.primaryText}>حفظ المنتج</Text></Pressable>
+      <Pressable style={styles.primary} onPress={props.saveProduct}><Text style={styles.primaryText}>{props.editingId ? 'حفظ تعديل المنتج' : 'حفظ المنتج'}</Text></Pressable>
     </View>
-    <View style={styles.rowBetween}><Text style={styles.sectionTitle}>المنتجات ({props.products.length})</Text><Pressable onPress={() => props.exportPdf(false)}><Text style={styles.link}>PDF الكل</Text></Pressable></View>
-    <Pressable style={styles.secondary} onPress={() => props.exportPdf(true)}><Text style={styles.secondaryText}>📄 مشاركة PDF المعتمد فقط</Text></Pressable>
-    {props.products.map((item: Product) => <View style={styles.product} key={item.id}><Image source={{ uri: item.imageUri }} style={styles.productImage} /><View style={styles.productInfo}><Text style={styles.productName}>{item.name}</Text><Text style={styles.price}>{item.price || 'السعر عند الطلب'} جنيه</Text><Text style={styles.productNotes} numberOfLines={2}>{item.category || 'أخرى'} • {item.packCount || '1'} عبوة{item.notes ? ` • ${item.notes}` : ''}</Text><View style={styles.actions}><Pressable onPress={() => props.toggleApproved(item.id)}><Text style={item.approved ? styles.approved : styles.action}>{item.approved ? '✓ معتمد' : 'اعتماد'}</Text></Pressable><Pressable onPress={() => props.deleteProduct(item.id)}><Text style={styles.delete}>حذف</Text></Pressable></View></View></View>)}
-    {!props.products.length && <Text style={styles.empty}>لسه مفيش منتجات. ابدأ بإضافة أول صورة.</Text>}
+    <View style={styles.panel}><Text style={styles.panelTitle}>بحث وتنظيم الكتالوج</Text><TextInput style={styles.input} placeholder="ابحث بالاسم أو التصنيف أو الملاحظات" placeholderTextColor="#73798a" value={props.searchQuery} onChangeText={props.setSearchQuery} /><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>{props.categories.map((category: string) => <Pressable key={category} style={[styles.chip, props.categoryFilter === category && styles.chipActive]} onPress={() => props.setCategoryFilter(category)}><Text style={styles.chipText}>{category}</Text></Pressable>)}</ScrollView></View>
+    <View style={styles.rowBetween}><Text style={styles.sectionTitle}>المنتجات ({props.visibleProducts.length}/{props.products.length})</Text><Pressable onPress={() => props.exportPdf(false, false)}><Text style={styles.link}>PDF صور</Text></Pressable></View>
+    <View style={styles.exportRow}><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(false, true)}><Text style={styles.secondaryText}>جدول PDF</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportInvoice}><Text style={styles.secondaryText}>فاتورة</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportCsv}><Text style={styles.secondaryText}>CSV / Excel</Text></Pressable><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(true, false)}><Text style={styles.secondaryText}>المعتمد</Text></Pressable></View>
+    {props.selectedProductIds.length > 0 && <View style={styles.bulkBar}><Text style={styles.bulkText}>تم تحديد {props.selectedProductIds.length}</Text><Pressable onPress={props.bulkApprove}><Text style={styles.approved}>اعتماد الكل</Text></Pressable><Pressable onPress={props.bulkDelete}><Text style={styles.delete}>حذف الكل</Text></Pressable></View>}
+    {props.visibleProducts.map((item: Product) => <View style={[styles.product, props.selectedProductIds.includes(item.id) && styles.productSelected]} key={item.id}><Pressable style={styles.selectBox} onPress={() => props.toggleSelected(item.id)}><Text style={props.selectedProductIds.includes(item.id) ? styles.selectedMark : styles.action}>{props.selectedProductIds.includes(item.id) ? '✓' : '○'}</Text></Pressable><Image source={{ uri: item.imageUri }} style={styles.productImage} /><View style={styles.productInfo}><Text style={styles.productName}>{item.name}</Text><Text style={styles.price}>{item.price || 'السعر عند الطلب'} جنيه</Text><Text style={styles.productNotes} numberOfLines={2}>{item.category || 'أخرى'} • {item.packCount || '1'} عبوة{item.notes ? ` • ${item.notes}` : ''}</Text><View style={styles.actions}><Pressable onPress={() => props.toggleApproved(item.id)}><Text style={item.approved ? styles.approved : styles.action}>{item.approved ? '✓ معتمد' : 'اعتماد'}</Text></Pressable><Pressable onPress={() => props.editProduct(item)}><Text style={styles.link}>تعديل</Text></Pressable><Pressable onPress={() => props.shareProduct(item)}><Text style={styles.link}>مشاركة</Text></Pressable><Pressable onPress={() => props.deleteProduct(item.id)}><Text style={styles.delete}>حذف</Text></Pressable></View></View></View>)}
+    {!props.visibleProducts.length && <Text style={styles.empty}>{props.products.length ? 'لا توجد نتائج بهذا البحث أو التصنيف.' : 'لسه مفيش منتجات. ابدأ بإضافة أول صورة.'}</Text>}
   </ScrollView>;
 }
 
@@ -306,8 +385,34 @@ function IncomingBatchPanel({ incomingDrafts, updateIncomingDraft, saveIncomingD
 }
 
 function CropScreen({ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, chooseImage, applyCrop, busy }: any) {
-  const guide = useMemo(() => ({ left: `${(cropBox.x / sourceSize.width) * 100}%`, top: `${(cropBox.y / sourceSize.height) * 100}%`, width: `${(cropBox.width / sourceSize.width) * 100}%`, height: `${(cropBox.height / sourceSize.height) * 100}%` }), [cropBox, sourceSize]);
-  return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>قص الصورة بالإحداثيات</Text><Text style={styles.helper}>الإطار الأصفر هو الجزء الذي سيتم استخراجه. الصورة الأصلية لا يتم تصغيرها.</Text>{cropImage ? <><View style={styles.previewFrame}><Image source={{ uri: cropImage }} style={styles.previewImage} resizeMode="contain" /><View style={[styles.cropGuide, guide as any]}><View style={styles.crossH} /><View style={styles.crossV} /></View></View><Text style={styles.coordinates}>X1 {cropBox.x}  •  Y1 {cropBox.y}  •  X2 {cropBox.x + cropBox.width}  •  Y2 {cropBox.y + cropBox.height}</Text><View style={styles.coordGrid}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.coordCell} key={field}><Text style={styles.coordLabel}>{field === 'x' ? 'بداية X' : field === 'y' ? 'بداية Y' : field === 'width' ? 'العرض' : 'الارتفاع'}</Text><TextInput style={styles.coordInput} keyboardType="number-pad" value={String(cropBox[field])} onChangeText={(value) => setCropBox({ ...cropBox, [field]: Math.max(1, Number(value) || 0) })} /></View>)}</View><View style={styles.nudgeRow}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.nudge} key={field}><Text style={styles.nudgeLabel}>{field === 'x' ? 'X' : field === 'y' ? 'Y' : field === 'width' ? 'العرض' : 'الطول'}</Text><View style={styles.nudgeButtons}><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, -10)}><Text style={styles.smallButtonText}>−</Text></Pressable><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, 10)}><Text style={styles.smallButtonText}>＋</Text></Pressable></View></View>)}</View><Pressable style={styles.primary} onPress={applyCrop} disabled={busy}><Text style={styles.primaryText}>{busy ? 'جاري القص...' : 'استخراج PNG بجودة كاملة'}</Text></Pressable></> : <Pressable style={styles.emptyCrop} onPress={() => chooseImage(true)}><Text style={styles.plus}>＋</Text><Text style={styles.imagePickerText}>اختر صورة لبدء القص</Text></Pressable>}</ScrollView>;
+  const [frameSize, setFrameSize] = useState({ width: 1, height: 330 });
+  const [cropZoom, setCropZoom] = useState(1);
+  const dragStart = useRef({ x: 0, y: 0 });
+  const imageRect = useMemo(() => {
+    const scale = Math.min(frameSize.width / sourceSize.width, frameSize.height / sourceSize.height) * cropZoom;
+    const width = sourceSize.width * scale;
+    const height = sourceSize.height * scale;
+    return { scale, left: (frameSize.width - width) / 2, top: (frameSize.height - height) / 2, width, height };
+  }, [cropZoom, frameSize, sourceSize]);
+  const toSourcePoint = (locationX: number, locationY: number) => ({
+    x: Math.max(0, Math.min(sourceSize.width, (locationX - imageRect.left) / imageRect.scale)),
+    y: Math.max(0, Math.min(sourceSize.height, (locationY - imageRect.top) / imageRect.scale)),
+  });
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => Boolean(cropImage),
+    onPanResponderGrant: (event) => {
+      dragStart.current = toSourcePoint(event.nativeEvent.locationX, event.nativeEvent.locationY);
+      setCropBox({ x: dragStart.current.x, y: dragStart.current.y, width: 1, height: 1 });
+    },
+    onPanResponderMove: (event) => {
+      const current = toSourcePoint(event.nativeEvent.locationX, event.nativeEvent.locationY);
+      const x = Math.min(dragStart.current.x, current.x);
+      const y = Math.min(dragStart.current.y, current.y);
+      setCropBox({ x, y, width: Math.max(1, Math.abs(current.x - dragStart.current.x)), height: Math.max(1, Math.abs(current.y - dragStart.current.y)) });
+    },
+  }), [cropImage, imageRect, sourceSize, setCropBox]);
+  const guide = { left: imageRect.left + cropBox.x * imageRect.scale, top: imageRect.top + cropBox.y * imageRect.scale, width: cropBox.width * imageRect.scale, height: cropBox.height * imageRect.scale };
+  return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>قص الصورة بالسحب</Text><Text style={styles.helper}>المس الصورة واسحب بإصبعك لتحديد الجزء المطلوب. الإطار الأصفر والإحداثيات بيتحدثوا تلقائيًا، والأرقام تحتها للضبط الدقيق فقط.</Text>{cropImage ? <><View style={styles.previewFrame} onLayout={(event) => setFrameSize({ width: event.nativeEvent.layout.width, height: event.nativeEvent.layout.height })} {...panResponder.panHandlers}><Image source={{ uri: cropImage }} style={[styles.previewImage, { position: 'absolute', width: imageRect.width, height: imageRect.height, left: imageRect.left, top: imageRect.top }]} /><View pointerEvents="none" style={[styles.cropGuide, guide]}><View style={styles.crossH} /><View style={styles.crossV} /></View><View pointerEvents="none" style={styles.dragHint}><Text style={styles.dragHintText}>اسحب لتحديد القص</Text></View></View><View style={styles.zoomRow}><Text style={styles.coordLabel}>تكبير المعاينة {Math.round(cropZoom * 100)}%</Text><Pressable style={styles.smallButton} onPress={() => setCropZoom((value: number) => Math.max(1, Number((value - 0.25).toFixed(2))))}><Text style={styles.smallButtonText}>−</Text></Pressable><Pressable style={styles.smallButton} onPress={() => setCropZoom((value: number) => Math.min(2.5, Number((value + 0.25).toFixed(2))))}><Text style={styles.smallButtonText}>＋</Text></Pressable><Pressable style={styles.resetZoom} onPress={() => setCropZoom(1)}><Text style={styles.link}>إعادة</Text></Pressable></View><Text style={styles.coordinates}>X1 {Math.round(cropBox.x)}  •  Y1 {Math.round(cropBox.y)}  •  X2 {Math.round(cropBox.x + cropBox.width)}  •  Y2 {Math.round(cropBox.y + cropBox.height)}</Text><View style={styles.coordGrid}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.coordCell} key={field}><Text style={styles.coordLabel}>{field === 'x' ? 'بداية X' : field === 'y' ? 'بداية Y' : field === 'width' ? 'العرض' : 'الارتفاع'}</Text><TextInput style={styles.coordInput} keyboardType="number-pad" value={String(Math.round(cropBox[field]))} onChangeText={(value) => setCropBox({ ...cropBox, [field]: Math.max(1, Number(value) || 0) })} /></View>)}</View><View style={styles.nudgeRow}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.nudge} key={field}><Text style={styles.nudgeLabel}>{field === 'x' ? 'X' : field === 'y' ? 'Y' : field === 'width' ? 'العرض' : 'الطول'}</Text><View style={styles.nudgeButtons}><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, -10)}><Text style={styles.smallButtonText}>−</Text></Pressable><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, 10)}><Text style={styles.smallButtonText}>＋</Text></Pressable></View></View>)}</View><Pressable style={styles.primary} onPress={applyCrop} disabled={busy}><Text style={styles.primaryText}>{busy ? 'جاري القص...' : 'استخراج PNG بجودة كاملة'}</Text></Pressable></> : <Pressable style={styles.emptyCrop} onPress={() => chooseImage(true)}><Text style={styles.plus}>＋</Text><Text style={styles.imagePickerText}>اختر صورة لبدء القص</Text></Pressable>}</ScrollView>;
 }
 
 function SettingsScreen({ products }: { products: Product[] }) { return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>إعدادات التطبيق</Text><View style={styles.panel}><Text style={styles.panelTitle}>حفظ محلي</Text><Text style={styles.helper}>المنتجات محفوظة على الهاتف تلقائيًا وعددها الآن {products.length}.</Text><Text style={styles.helper}>المونتاج والقص والكتالوج وPDF تعمل بدون إنترنت. تحليل Gemini ورادار تيليجرام يحتاجان اتصالًا عند الاستخدام.</Text></View><View style={styles.panel}><Text style={styles.panelTitle}>نسخة Android التجريبية</Text><Text style={styles.helper}>هذه نسخة موبايل خفيفة بواجهة عربية RTL، وتستعد للبناء كـ APK من Expo/EAS.</Text></View></ScrollView>; }
@@ -316,5 +421,5 @@ function NavButton({ icon, label, active, onPress }: { icon: string; label: stri
 function escapeHtml(value: string) { return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[char] as string)); }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: BG }, body: { flex: 1 }, header: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, kicker: { color: RED, fontSize: 12, fontWeight: '800', textAlign: 'right' }, title: { color: '#fff', fontSize: 25, fontWeight: '900', textAlign: 'right' }, badge: { backgroundColor: '#29212a', borderRadius: 18, paddingHorizontal: 13, paddingVertical: 8 }, badgeText: { color: '#ffc3c4', fontWeight: '700' }, scroll: { padding: 18, paddingBottom: 30 }, sectionTitle: { color: '#fff', fontSize: 21, fontWeight: '900', textAlign: 'right', marginBottom: 5 }, helper: { color: MUTED, textAlign: 'right', lineHeight: 21, marginBottom: 14 }, panel: { backgroundColor: PANEL, borderRadius: 18, padding: 15, marginBottom: 16 }, incomingPanel: { backgroundColor: '#2a2026', borderRadius: 18, padding: 14, marginBottom: 16, borderWidth: 1, borderColor: '#71343e' }, incomingCard: { backgroundColor: PANEL, borderRadius: 14, padding: 11, marginBottom: 12 }, incomingHeader: { flexDirection: 'row-reverse', alignItems: 'center', gap: 10, marginBottom: 10 }, incomingImage: { width: 72, height: 72, borderRadius: 10, backgroundColor: '#262a34' }, incomingTitle: { color: '#fff', fontWeight: '900', fontSize: 15 }, twoInputs: { flexDirection: 'row-reverse', gap: 9 }, halfInput: { flex: 1 }, panelTitle: { color: '#fff', fontSize: 16, fontWeight: '800', textAlign: 'right', marginBottom: 12 }, imagePicker: { height: 145, borderRadius: 14, borderWidth: 1, borderColor: '#3a3f4e', borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginBottom: 12, overflow: 'hidden' }, draftImage: { width: '100%', height: '100%' }, plus: { fontSize: 34, color: RED, lineHeight: 38 }, imagePickerText: { color: '#d9dce4', fontWeight: '700' }, input: { backgroundColor: '#242832', color: '#fff', borderRadius: 12, paddingHorizontal: 13, paddingVertical: 12, marginBottom: 9, textAlign: 'right', fontSize: 15 }, notes: { minHeight: 74, textAlignVertical: 'top' }, primary: { backgroundColor: RED, borderRadius: 12, paddingVertical: 14, alignItems: 'center', marginTop: 4 }, primaryText: { color: '#fff', fontWeight: '900', fontSize: 15 }, secondary: { backgroundColor: '#272b36', borderRadius: 12, paddingVertical: 12, alignItems: 'center', marginBottom: 14 }, secondaryText: { color: '#fff', fontWeight: '800' }, rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }, link: { color: '#ff9b9e', fontWeight: '800' }, product: { backgroundColor: PANEL, borderRadius: 16, padding: 11, marginBottom: 10, flexDirection: 'row', gap: 12 }, productImage: { width: 92, height: 92, borderRadius: 12, backgroundColor: '#262a34' }, productInfo: { flex: 1, alignItems: 'flex-end' }, productName: { color: '#fff', fontSize: 16, fontWeight: '900', textAlign: 'right' }, price: { color: '#ff9b9e', fontWeight: '800', marginTop: 3 }, productNotes: { color: MUTED, textAlign: 'right', marginTop: 4 }, actions: { flexDirection: 'row', gap: 18, marginTop: 8 }, action: { color: '#cbd0da', fontWeight: '800' }, approved: { color: '#6ee7a1', fontWeight: '900' }, delete: { color: '#ff777c', fontWeight: '800' }, empty: { color: MUTED, textAlign: 'center', marginTop: 35 }, nav: { height: 78, backgroundColor: '#171920', borderTopWidth: 1, borderTopColor: '#2b2f3b', flexDirection: 'row-reverse', justifyContent: 'space-around', alignItems: 'center', paddingBottom: 7 }, navButton: { alignItems: 'center', paddingHorizontal: 18, paddingVertical: 7, borderRadius: 15 }, navActive: { backgroundColor: '#382126' }, navIcon: { fontSize: 20 }, navLabel: { color: MUTED, fontSize: 12, marginTop: 3 }, navLabelActive: { color: '#ffb0b2', fontWeight: '800' }, previewFrame: { height: 330, backgroundColor: '#050608', borderRadius: 16, overflow: 'hidden', marginTop: 12, position: 'relative' }, previewImage: { width: '100%', height: '100%' }, cropGuide: { position: 'absolute', borderColor: '#ffd54a', borderWidth: 3, backgroundColor: 'rgba(255,213,74,0.08)' }, crossH: { position: 'absolute', left: 0, right: 0, top: '50%', height: 1, backgroundColor: 'rgba(255,255,255,0.6)' }, crossV: { position: 'absolute', top: 0, bottom: 0, left: '50%', width: 1, backgroundColor: 'rgba(255,255,255,0.6)' }, coordinates: { color: '#ffd54a', textAlign: 'center', fontWeight: '800', marginVertical: 12 }, coordGrid: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 9, marginBottom: 12 }, coordCell: { width: '48%' }, coordLabel: { color: MUTED, textAlign: 'right', fontSize: 12, marginBottom: 4 }, coordInput: { backgroundColor: '#242832', color: '#fff', borderRadius: 10, padding: 10, textAlign: 'center' }, nudgeRow: { flexDirection: 'row-reverse', justifyContent: 'space-between', marginBottom: 15 }, nudge: { alignItems: 'center' }, nudgeLabel: { color: MUTED, fontSize: 12, marginBottom: 5 }, nudgeButtons: { flexDirection: 'row', gap: 5 }, smallButton: { backgroundColor: '#303542', width: 35, height: 32, borderRadius: 9, justifyContent: 'center', alignItems: 'center' }, smallButtonText: { color: '#fff', fontSize: 21 }, emptyCrop: { height: 260, borderRadius: 16, borderWidth: 1, borderColor: '#3a3f4e', borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginTop: 16 },
+  safe: { flex: 1, backgroundColor: BG }, body: { flex: 1 }, header: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, brandBlock: { flexDirection: 'row', alignItems: 'center', gap: 9 }, brandLogo: { width: 40, height: 40, borderRadius: 12 }, kicker: { color: RED, fontSize: 12, fontWeight: '800', textAlign: 'right' }, title: { color: '#fff', fontSize: 25, fontWeight: '900', textAlign: 'right' }, badge: { backgroundColor: '#29212a', borderRadius: 18, paddingHorizontal: 13, paddingVertical: 8 }, badgeText: { color: '#ffc3c4', fontWeight: '700' }, scroll: { padding: 18, paddingBottom: 30 }, sectionTitle: { color: '#fff', fontSize: 21, fontWeight: '900', textAlign: 'right', marginBottom: 5 }, helper: { color: MUTED, textAlign: 'right', lineHeight: 21, marginBottom: 14 }, panel: { backgroundColor: PANEL, borderRadius: 18, padding: 15, marginBottom: 16 }, statsRow: { flexDirection: 'row-reverse', gap: 8, marginBottom: 16 }, stat: { flex: 1, backgroundColor: '#242832', borderRadius: 14, paddingVertical: 11, alignItems: 'center' }, statNumber: { color: '#fff', fontSize: 20, fontWeight: '900' }, statLabel: { color: MUTED, fontSize: 11, marginTop: 2 }, chips: { flexDirection: 'row-reverse', gap: 8, paddingBottom: 2 }, chip: { backgroundColor: '#303542', borderRadius: 18, paddingHorizontal: 13, paddingVertical: 8 }, chipActive: { backgroundColor: RED }, chipText: { color: '#fff', fontWeight: '700' }, exportRow: { flexDirection: 'row-reverse', gap: 7, marginBottom: 12 }, secondarySmall: { flex: 1, backgroundColor: '#272b36', borderRadius: 10, paddingVertical: 11, alignItems: 'center' }, bulkBar: { flexDirection: 'row-reverse', alignItems: 'center', gap: 15, backgroundColor: '#2a2026', borderRadius: 12, padding: 12, marginBottom: 12 }, bulkText: { color: '#fff', fontWeight: '800', flex: 1 }, productSelected: { borderWidth: 1, borderColor: '#ffd54a' }, selectBox: { width: 25, justifyContent: 'center', alignItems: 'center' }, selectedMark: { color: '#ffd54a', fontSize: 20, fontWeight: '900' }, incomingPanel: { backgroundColor: '#2a2026', borderRadius: 18, padding: 14, marginBottom: 16, borderWidth: 1, borderColor: '#71343e' }, incomingCard: { backgroundColor: PANEL, borderRadius: 14, padding: 11, marginBottom: 12 }, incomingHeader: { flexDirection: 'row-reverse', alignItems: 'center', gap: 10, marginBottom: 10 }, incomingImage: { width: 72, height: 72, borderRadius: 10, backgroundColor: '#262a34' }, incomingTitle: { color: '#fff', fontWeight: '900', fontSize: 15 }, twoInputs: { flexDirection: 'row-reverse', gap: 9 }, halfInput: { flex: 1 }, panelTitle: { color: '#fff', fontSize: 16, fontWeight: '800', textAlign: 'right', marginBottom: 12 }, imagePicker: { height: 145, borderRadius: 14, borderWidth: 1, borderColor: '#3a3f4e', borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginBottom: 12, overflow: 'hidden' }, draftImage: { width: '100%', height: '100%' }, plus: { fontSize: 34, color: RED, lineHeight: 38 }, imagePickerText: { color: '#d9dce4', fontWeight: '700' }, input: { backgroundColor: '#242832', color: '#fff', borderRadius: 12, paddingHorizontal: 13, paddingVertical: 12, marginBottom: 9, textAlign: 'right', fontSize: 15 }, notes: { minHeight: 74, textAlignVertical: 'top' }, primary: { backgroundColor: RED, borderRadius: 12, paddingVertical: 14, alignItems: 'center', marginTop: 4 }, primaryText: { color: '#fff', fontWeight: '900', fontSize: 15 }, secondary: { backgroundColor: '#272b36', borderRadius: 12, paddingVertical: 12, alignItems: 'center', marginBottom: 14 }, secondaryText: { color: '#fff', fontWeight: '800' }, rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }, link: { color: '#ff9b9e', fontWeight: '800' }, product: { backgroundColor: PANEL, borderRadius: 16, padding: 11, marginBottom: 10, flexDirection: 'row', gap: 12 }, productImage: { width: 92, height: 92, borderRadius: 12, backgroundColor: '#262a34' }, productInfo: { flex: 1, alignItems: 'flex-end' }, productName: { color: '#fff', fontSize: 16, fontWeight: '900', textAlign: 'right' }, price: { color: '#ff9b9e', fontWeight: '800', marginTop: 3 }, productNotes: { color: MUTED, textAlign: 'right', marginTop: 4 }, actions: { flexDirection: 'row', gap: 18, marginTop: 8 }, action: { color: '#cbd0da', fontWeight: '800' }, approved: { color: '#6ee7a1', fontWeight: '900' }, delete: { color: '#ff777c', fontWeight: '800' }, empty: { color: MUTED, textAlign: 'center', marginTop: 35 }, nav: { height: 78, backgroundColor: '#171920', borderTopWidth: 1, borderTopColor: '#2b2f3b', flexDirection: 'row-reverse', justifyContent: 'space-around', alignItems: 'center', paddingBottom: 7 }, navButton: { alignItems: 'center', paddingHorizontal: 18, paddingVertical: 7, borderRadius: 15 }, navActive: { backgroundColor: '#382126' }, navIcon: { fontSize: 20 }, navLabel: { color: MUTED, fontSize: 12, marginTop: 3 }, navLabelActive: { color: '#ffb0b2', fontWeight: '800' }, previewFrame: { height: 330, backgroundColor: '#050608', borderRadius: 16, overflow: 'hidden', marginTop: 12, position: 'relative' }, previewImage: { width: '100%', height: '100%' }, cropGuide: { position: 'absolute', borderColor: '#ffd54a', borderWidth: 3, backgroundColor: 'rgba(255,213,74,0.08)' }, crossH: { position: 'absolute', left: 0, right: 0, top: '50%', height: 1, backgroundColor: 'rgba(255,255,255,0.6)' }, crossV: { position: 'absolute', top: 0, bottom: 0, left: '50%', width: 1, backgroundColor: 'rgba(255,255,255,0.6)' }, coordinates: { color: '#ffd54a', textAlign: 'center', fontWeight: '800', marginVertical: 12 }, coordGrid: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 9, marginBottom: 12 }, coordCell: { width: '48%' }, coordLabel: { color: MUTED, textAlign: 'right', fontSize: 12, marginBottom: 4 }, coordInput: { backgroundColor: '#242832', color: '#fff', borderRadius: 10, padding: 10, textAlign: 'center' }, nudgeRow: { flexDirection: 'row-reverse', justifyContent: 'space-between', marginBottom: 15 }, nudge: { alignItems: 'center' }, nudgeLabel: { color: MUTED, fontSize: 12, marginBottom: 5 }, nudgeButtons: { flexDirection: 'row', gap: 5 }, smallButton: { backgroundColor: '#303542', width: 35, height: 32, borderRadius: 9, justifyContent: 'center', alignItems: 'center' }, smallButtonText: { color: '#fff', fontSize: 21 }, emptyCrop: { height: 260, borderRadius: 16, borderWidth: 1, borderColor: '#3a3f4e', borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginTop: 16 }, dragHint: { position: 'absolute', left: 0, right: 0, top: '50%', alignItems: 'center' }, dragHintText: { color: '#fff', backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 12, fontWeight: '800' }, zoomRow: { flexDirection: 'row-reverse', alignItems: 'center', gap: 8, marginTop: 10, marginBottom: 2 }, resetZoom: { paddingHorizontal: 8, paddingVertical: 5 },
 });
