@@ -279,6 +279,38 @@ export default function App() {
     });
   };
 
+  const shareFile = async (uri: string, mimeType: string, dialogTitle: string, extension: string) => {
+    if (!(await Sharing.isAvailableAsync())) {
+      Alert.alert('المشاركة غير متاحة', 'جرّب فتح التطبيق على هاتف Android فعلي وتأكد من وجود تطبيق مشاركة مثبت.');
+      return;
+    }
+    const shareUri = `${FileSystem.cacheDirectory}booprog_share_${Date.now()}.${extension}`;
+    try {
+      await FileSystem.copyAsync({ from: uri, to: shareUri });
+      await Sharing.shareAsync(shareUri, { mimeType, dialogTitle, UTI: mimeType });
+    } catch {
+      try {
+        await Sharing.shareAsync(uri, { mimeType, dialogTitle, UTI: mimeType });
+      } catch {
+        Alert.alert('تعذر مشاركة الملف', 'تم إنشاء الملف لكن Android لم يفتح نافذة المشاركة. جرّب مرة أخرى.');
+      }
+    }
+  };
+
+  const makePdfImage = async (uri: string) => {
+    let resizedUri = '';
+    try {
+      const resized = await ImageManipulator.manipulateAsync(uri, [{ resize: { width: 900 } }], { compress: 0.78, format: ImageManipulator.SaveFormat.JPEG });
+      resizedUri = resized.uri;
+      const base64 = await FileSystem.readAsStringAsync(resizedUri, { encoding: FileSystem.EncodingType.Base64 });
+      return `<img src="data:image/jpeg;base64,${base64}" />`;
+    } catch {
+      return '';
+    } finally {
+      if (resizedUri && resizedUri !== uri) FileSystem.deleteAsync(resizedUri, { idempotent: true }).catch(() => undefined);
+    }
+  };
+
   const exportPdf = async (approvedOnly = false, tableMode = false) => {
     const list = approvedOnly ? products.filter((item) => item.approved) : products;
     if (!list.length) {
@@ -287,20 +319,15 @@ export default function App() {
     }
     setBusy(true);
     try {
-      const cards = await Promise.all(list.map(async (item) => {
-        let image = '';
-        try {
-          const base64 = await FileSystem.readAsStringAsync(item.imageUri, { encoding: FileSystem.EncodingType.Base64 });
-          image = `<img src="data:image/jpeg;base64,${base64}" />`;
-        } catch {
-          image = '';
-        }
-        return tableMode ? `<tr><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.category || 'أخرى')}</td><td>${escapeHtml(item.price || 'عند الطلب')}</td><td>${escapeHtml(item.packCount || '1')}</td><td>${escapeHtml(item.notes)}</td></tr>` : `<article><div class="photo">${image}</div><h2>${escapeHtml(item.name)}</h2><strong>${escapeHtml(item.price || 'السعر عند الطلب')} جنيه</strong><p>${escapeHtml(item.category || 'أخرى')} • ${escapeHtml(item.packCount || '1')} عبوة</p><p>${escapeHtml(item.notes)}</p></article>`;
-      }));
-      const content = tableMode ? `<table><thead><tr><th>اسم المنتج</th><th>التصنيف</th><th>السعر</th><th>عدد العبوة</th><th>الملاحظات</th></tr></thead><tbody>${cards.join('')}</tbody></table>` : `<main>${cards.join('')}</main>`;
+      const cards: string[] = [];
+      for (const item of list) {
+        const image = tableMode ? '' : await makePdfImage(item.imageUri);
+        cards.push(tableMode ? `<tr><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.category || 'أخرى')}</td><td>${escapeHtml(item.price || 'عند الطلب')}</td><td>${escapeHtml(item.piecePrice || '')}</td><td>${escapeHtml(item.packCount || '1')}</td><td>${escapeHtml(item.cartonCount || '1')}</td><td>${escapeHtml(item.notes)}</td></tr>` : `<article><div class="photo">${image}</div><h2>${escapeHtml(item.name)}</h2><strong>${escapeHtml(item.price || 'السعر عند الطلب')} جنيه</strong><p>${escapeHtml(item.category || 'أخرى')} • ${escapeHtml(item.packCount || '1')} عبوة • ${escapeHtml(item.cartonCount || '1')} كرتونة</p><p>سعر القطعة: ${escapeHtml(item.piecePrice || 'غير محسوب')} جنيه</p><p>${escapeHtml(item.notes)}</p></article>`);
+      }
+      const content = tableMode ? `<table><thead><tr><th>اسم المنتج</th><th>التصنيف</th><th>السعر</th><th>سعر القطعة</th><th>عدد العبوة</th><th>عدد الكراتين</th><th>الملاحظات</th></tr></thead><tbody>${cards.join('')}</tbody></table>` : `<main>${cards.join('')}</main>`;
       const html = `<html dir="rtl"><head><meta charset="utf-8"><style>body{font-family:Arial;background:#fff;color:#171923;padding:20px}h1{color:#d94248;border-bottom:3px solid #d94248;padding-bottom:10px}main{display:flex;flex-wrap:wrap;gap:12px}article{width:46%;border:1px solid #ddd;border-radius:12px;padding:10px;margin-bottom:12px;box-sizing:border-box}.photo{height:170px;text-align:center}.photo img{max-width:100%;max-height:170px}h2{font-size:18px;margin:8px 0}strong{color:#d94248;font-size:17px}p{color:#555}table{width:100%;border-collapse:collapse;margin-top:18px}th{background:#e3484d;color:#fff}td,th{border:1px solid #cfd3dc;padding:10px;text-align:right}tr:nth-child(even){background:#f5f6f8}</style></head><body><h1>${tableMode ? 'جدول كتالوج المنتجات' : 'كتالوج المنتجات'}</h1>${content}</body></html>`;
       const file = await Print.printToFileAsync({ html });
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', dialogTitle: 'مشاركة كتالوج المنتجات' });
+      await shareFile(file.uri, 'application/pdf', 'مشاركة كتالوج المنتجات', 'pdf');
     } catch {
       Alert.alert('تعذر إنشاء PDF', 'تأكد من وجود منتجات وصور محفوظة.');
     } finally {
@@ -317,7 +344,7 @@ export default function App() {
     const csv = '\uFEFF' + rows.map((row) => row.map((value) => `"${String(value || '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const uri = `${FileSystem.documentDirectory}booprog_catalog_${Date.now()}.csv`;
     await FileSystem.writeAsStringAsync(uri, csv, { encoding: FileSystem.EncodingType.UTF8 });
-    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: 'text/csv', dialogTitle: 'مشاركة جدول الكتالوج' });
+    await shareFile(uri, 'text/csv', 'مشاركة جدول الكتالوج', 'csv');
   };
 
   const exportInvoice = async () => {
@@ -330,12 +357,26 @@ export default function App() {
       const rows = products.map((item, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.category || 'أخرى')}</td><td>${escapeHtml(item.packCount || '1')}</td><td>${escapeHtml(item.price || 'عند الطلب')}</td></tr>`).join('');
       const html = `<html dir="rtl"><head><meta charset="utf-8"><style>body{font-family:Arial;color:#171923;padding:24px}h1{color:#d94248;margin-bottom:4px}.meta{color:#666;margin-bottom:18px}table{width:100%;border-collapse:collapse}th{background:#e3484d;color:#fff}td,th{border:1px solid #cfd3dc;padding:11px;text-align:right}tr:nth-child(even){background:#f5f6f8}.footer{margin-top:28px;border-top:2px solid #e3484d;padding-top:12px}</style></head><body><h1>فاتورة / قائمة منتجات</h1><div class="meta">Bo0 Factory • ${new Date().toLocaleDateString('ar-EG')}</div><table><thead><tr><th>#</th><th>اسم المنتج</th><th>التصنيف</th><th>العبوة</th><th>السعر</th></tr></thead><tbody>${rows}</tbody></table><div class="footer">ملاحظات: الأسعار والبيانات قابلة للتعديل من داخل التطبيق.</div></body></html>`;
       const file = await Print.printToFileAsync({ html });
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', dialogTitle: 'مشاركة الفاتورة' });
+      await shareFile(file.uri, 'application/pdf', 'مشاركة الفاتورة', 'pdf');
     } catch {
       Alert.alert('تعذر إنشاء الفاتورة', 'حاول مرة أخرى بعد التأكد من وجود منتجات.');
     } finally {
       setBusy(false);
     }
+  };
+
+  const clearExportCache = async () => {
+    try {
+      const files = await FileSystem.readDirectoryAsync(FileSystem.cacheDirectory || '');
+      await Promise.all(files.filter((name) => name.startsWith('booprog_share_')).map((name) => FileSystem.deleteAsync(`${FileSystem.cacheDirectory}${name}`, { idempotent: true })));
+      Alert.alert('تم التنظيف', 'تم حذف نسخ المشاركة المؤقتة فقط، والمنتجات والصور الأصلية لم تتأثر.');
+    } catch {
+      Alert.alert('تعذر التنظيف', 'جرّب مرة أخرى من شاشة الإعدادات.');
+    }
+  };
+
+  const resetFilters = () => {
+    setSearchQuery(''); setCategoryFilter('الكل'); setMinPriceFilter(''); setMaxPriceFilter('');
   };
 
   const toggleApproved = async (id: string) => {
@@ -356,7 +397,7 @@ export default function App() {
       <View style={styles.body}>
         {tab === 'catalog' && <CatalogScreen {...{ products, visibleProducts, categories, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftCartonCount, draftNotes, editingId, searchQuery, categoryFilter, minPriceFilter, maxPriceFilter, selectedProductIds, setSearchQuery, setCategoryFilter, setMinPriceFilter, setMaxPriceFilter, setEditingId, cancelEdit, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftCartonCount, setDraftNotes, chooseImage, saveProduct, editProduct, toggleApproved, toggleSelected, bulkApprove, bulkDelete, deleteProduct, shareProduct, exportPdf, exportCsv, exportInvoice, busy, setTab }} />}
         {tab === 'crop' && <CropScreen {...{ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, chooseImage, applyCrop, busy }} />}
-        {tab === 'settings' && <SettingsScreen products={products} />}
+        {tab === 'settings' && <SettingsScreen products={products} clearExportCache={clearExportCache} resetFilters={resetFilters} />}
       </View>
       <View style={styles.nav}>
         <NavButton icon="🗂️" label="الكتالوج" active={tab === 'catalog'} onPress={() => setTab('catalog')} />
@@ -437,7 +478,7 @@ function CropScreen({ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, ch
   return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>قص الصورة بالسحب</Text><Text style={styles.helper}>المس الصورة واسحب بإصبعك لتحديد الجزء المطلوب. الإطار الأصفر والإحداثيات بيتحدثوا تلقائيًا، والأرقام تحتها للضبط الدقيق فقط.</Text>{cropImage ? <><View style={styles.previewFrame} onLayout={(event) => setFrameSize({ width: event.nativeEvent.layout.width, height: event.nativeEvent.layout.height })} {...panResponder.panHandlers}><Image source={{ uri: cropImage }} style={[styles.previewImage, { position: 'absolute', width: imageRect.width, height: imageRect.height, left: imageRect.left, top: imageRect.top }]} /><View pointerEvents="none" style={[styles.cropGuide, guide]}><View style={styles.crossH} /><View style={styles.crossV} /></View><View pointerEvents="none" style={styles.dragHint}><Text style={styles.dragHintText}>اسحب لتحديد القص</Text></View></View><View style={styles.zoomRow}><Text style={styles.coordLabel}>تكبير المعاينة {Math.round(cropZoom * 100)}%</Text><Pressable style={styles.smallButton} onPress={() => setCropZoom((value: number) => Math.max(1, Number((value - 0.25).toFixed(2))))}><Text style={styles.smallButtonText}>−</Text></Pressable><Pressable style={styles.smallButton} onPress={() => setCropZoom((value: number) => Math.min(2.5, Number((value + 0.25).toFixed(2))))}><Text style={styles.smallButtonText}>＋</Text></Pressable><Pressable style={styles.resetZoom} onPress={() => setCropZoom(1)}><Text style={styles.link}>إعادة</Text></Pressable></View><Text style={styles.coordinates}>X1 {Math.round(cropBox.x)}  •  Y1 {Math.round(cropBox.y)}  •  X2 {Math.round(cropBox.x + cropBox.width)}  •  Y2 {Math.round(cropBox.y + cropBox.height)}</Text><View style={styles.coordGrid}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.coordCell} key={field}><Text style={styles.coordLabel}>{field === 'x' ? 'بداية X' : field === 'y' ? 'بداية Y' : field === 'width' ? 'العرض' : 'الارتفاع'}</Text><TextInput style={styles.coordInput} keyboardType="number-pad" value={String(Math.round(cropBox[field]))} onChangeText={(value) => setCropBox({ ...cropBox, [field]: Math.max(1, Number(value) || 0) })} /></View>)}</View><View style={styles.nudgeRow}>{(['x', 'y', 'width', 'height'] as const).map((field) => <View style={styles.nudge} key={field}><Text style={styles.nudgeLabel}>{field === 'x' ? 'X' : field === 'y' ? 'Y' : field === 'width' ? 'العرض' : 'الطول'}</Text><View style={styles.nudgeButtons}><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, -10)}><Text style={styles.smallButtonText}>−</Text></Pressable><Pressable style={styles.smallButton} onPress={() => adjustCrop(field, 10)}><Text style={styles.smallButtonText}>＋</Text></Pressable></View></View>)}</View><Pressable style={styles.primary} onPress={applyCrop} disabled={busy}><Text style={styles.primaryText}>{busy ? 'جاري القص...' : 'استخراج PNG بجودة كاملة'}</Text></Pressable></> : <Pressable style={styles.emptyCrop} onPress={() => chooseImage(true)}><Text style={styles.plus}>＋</Text><Text style={styles.imagePickerText}>اختر صورة لبدء القص</Text></Pressable>}</ScrollView>;
 }
 
-function SettingsScreen({ products }: { products: Product[] }) { return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>إعدادات التطبيق</Text><View style={styles.panel}><Text style={styles.panelTitle}>حفظ محلي</Text><Text style={styles.helper}>المنتجات محفوظة على الهاتف تلقائيًا وعددها الآن {products.length}.</Text><Text style={styles.helper}>المونتاج والقص والكتالوج وPDF تعمل بدون إنترنت. تحليل Gemini ورادار تيليجرام يحتاجان اتصالًا عند الاستخدام.</Text></View><View style={styles.panel}><Text style={styles.panelTitle}>نسخة Android التجريبية</Text><Text style={styles.helper}>هذه نسخة موبايل خفيفة بواجهة عربية RTL، وتستعد للبناء كـ APK من Expo/EAS.</Text></View></ScrollView>; }
+function SettingsScreen({ products, clearExportCache, resetFilters }: { products: Product[]; clearExportCache: () => void; resetFilters: () => void }) { return <ScrollView contentContainerStyle={styles.scroll}><Text style={styles.sectionTitle}>إعدادات التطبيق</Text><View style={styles.panel}><Text style={styles.panelTitle}>حفظ محلي</Text><Text style={styles.helper}>المنتجات محفوظة على الهاتف تلقائيًا وعددها الآن {products.length}.</Text><Text style={styles.helper}>المونتاج والقص والكتالوج وPDF تعمل بدون إنترنت. تحليل Gemini ورادار تيليجرام يحتاجان اتصالًا عند الاستخدام.</Text></View><View style={styles.panel}><Text style={styles.panelTitle}>أداء ومشاركة</Text><Text style={styles.helper}>صور كتالوج PDF يتم تصغيرها مؤقتًا أثناء التصدير لتقليل استهلاك الرام، مع بقاء الصور الأصلية بدون تغيير.</Text><Pressable style={styles.secondary} onPress={clearExportCache}><Text style={styles.secondaryText}>تنظيف ملفات المشاركة المؤقتة</Text></Pressable><Pressable style={styles.secondary} onPress={resetFilters}><Text style={styles.secondaryText}>إعادة ضبط فلاتر الكتالوج</Text></Pressable></View><View style={styles.panel}><Text style={styles.panelTitle}>نسخة Android التجريبية</Text><Text style={styles.helper}>هذه نسخة موبايل خفيفة بواجهة عربية RTL، وتعمل أوفلاين بدون قاعدة بيانات خارجية.</Text></View></ScrollView>; }
 
 function NavButton({ icon, label, active, onPress }: { icon: string; label: string; active: boolean; onPress: () => void }) { return <Pressable style={[styles.navButton, active && styles.navActive]} onPress={onPress}><Text style={styles.navIcon}>{icon}</Text><Text style={[styles.navLabel, active && styles.navLabelActive]}>{label}</Text></Pressable>; }
 function escapeHtml(value: string) { return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[char] as string)); }
