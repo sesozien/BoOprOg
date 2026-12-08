@@ -4,7 +4,9 @@ import * as ImageManipulator from 'expo-image-manipulator';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
+import { Asset } from 'expo-asset';
 import { useIncomingShare } from 'expo-sharing';
+import JSZip from 'jszip';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -347,6 +349,54 @@ export default function App() {
     await shareFile(uri, 'text/csv', 'مشاركة جدول الكتالوج', 'csv');
   };
 
+  const exportTemplateXlsx = async () => {
+    if (!products.length) {
+      Alert.alert('الكتالوج فارغ', 'أضف منتجًا واحدًا على الأقل.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const asset = Asset.fromModule(require('./assets/catalog-template.xlsx'));
+      await asset.downloadAsync();
+      const templateUri = asset.localUri || asset.uri;
+      const templateBase64 = await FileSystem.readAsStringAsync(templateUri, { encoding: FileSystem.EncodingType.Base64 });
+      const zip = await JSZip.loadAsync(templateBase64, { base64: true });
+      const sheetPath = 'xl/worksheets/sheet2.xml';
+      let sheetXml = await zip.file(sheetPath)?.async('string');
+      if (!sheetXml) throw new Error('catalog-sheet-not-found');
+      const escapeXml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+      const setCell = (ref: string, value: string | number) => {
+        const cellPattern = new RegExp(`(<c\\b[^>]*\\br="${ref}"[^>]*>)[\\s\\S]*?(</c>)`);
+        const match = sheetXml!.match(cellPattern);
+        if (!match) return;
+        const openTag = match[1].replace(/\s+t="[^"]*"/g, '').replace(/>$/, '');
+        const content = typeof value === 'number' ? `<v>${value}</v>` : `<is><t>${escapeXml(value)}</t></is>`;
+        const type = typeof value === 'number' ? 'n' : 'inlineStr';
+        sheetXml = sheetXml!.replace(cellPattern, `${openTag} t="${type}">${content}${match[2]}`);
+      };
+      for (let row = 7; row <= 100; row += 1) {
+        const product = products[row - 7];
+        setCell(`A${row}`, 'لا');
+        setCell(`B${row}`, row - 6);
+        setCell(`C${row}`, '');
+        setCell(`D${row}`, product?.name || '');
+        setCell(`E${row}`, product ? Number(product.packCount) || 1 : '');
+        setCell(`F${row}`, product ? Number(product.cartonCount) || 1 : '');
+        setCell(`G${row}`, product ? Number(product.price.replace(',', '.')) || 0 : '');
+        setCell(`H${row}`, product ? Number(product.price.replace(',', '.')) || 0 : '');
+      }
+      zip.file(sheetPath, sheetXml);
+      const outputBase64 = await zip.generateAsync({ type: 'base64', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+      const outputUri = `${FileSystem.cacheDirectory}booprog_catalog_template_${Date.now()}.xlsx`;
+      await FileSystem.writeAsStringAsync(outputUri, outputBase64, { encoding: FileSystem.EncodingType.Base64 });
+      await shareFile(outputUri, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'مشاركة كتالوج Excel المطابق للقالب', 'xlsx');
+    } catch {
+      Alert.alert('تعذر إنشاء Excel', 'حدثت مشكلة أثناء تجهيز نسخة القالب. جرّب مرة أخرى.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const exportInvoice = async () => {
     if (!products.length) {
       Alert.alert('الكتالوج فارغ', 'أضف منتجًا واحدًا على الأقل.');
@@ -395,7 +445,7 @@ export default function App() {
       <StatusBar style="light" />
       <View style={styles.header}><View style={styles.brandBlock}><Image source={require('./assets/logo.png')} style={styles.brandLogo} /><View><Text style={styles.kicker}>Bo0 • Factory</Text><Text style={styles.title}>مصنع منتجك</Text></View></View><View style={styles.badge}><Text style={styles.badgeText}>{products.length} منتج</Text></View></View>
       <View style={styles.body}>
-        {tab === 'catalog' && <CatalogScreen {...{ products, visibleProducts, categories, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftCartonCount, draftNotes, editingId, searchQuery, categoryFilter, minPriceFilter, maxPriceFilter, selectedProductIds, setSearchQuery, setCategoryFilter, setMinPriceFilter, setMaxPriceFilter, setEditingId, cancelEdit, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftCartonCount, setDraftNotes, chooseImage, saveProduct, editProduct, toggleApproved, toggleSelected, bulkApprove, bulkDelete, deleteProduct, shareProduct, exportPdf, exportCsv, exportInvoice, busy, setTab }} />}
+        {tab === 'catalog' && <CatalogScreen {...{ products, visibleProducts, categories, incomingDrafts, updateIncomingDraft, saveIncomingDrafts, dismissIncoming: () => { setIncomingDrafts([]); AsyncStorage.removeItem(INCOMING_DRAFTS_KEY); clearSharedPayloads(); }, draftImage, draftName, draftPrice, draftCategory, draftPackCount, draftCartonCount, draftNotes, editingId, searchQuery, categoryFilter, minPriceFilter, maxPriceFilter, selectedProductIds, setSearchQuery, setCategoryFilter, setMinPriceFilter, setMaxPriceFilter, setEditingId, cancelEdit, setDraftName, setDraftPrice, setDraftCategory, setDraftPackCount, setDraftCartonCount, setDraftNotes, chooseImage, saveProduct, editProduct, toggleApproved, toggleSelected, bulkApprove, bulkDelete, deleteProduct, shareProduct, exportPdf, exportCsv, exportInvoice, exportTemplateXlsx, busy, setTab }} />}
         {tab === 'crop' && <CropScreen {...{ cropImage, cropBox, sourceSize, setCropBox, adjustCrop, chooseImage, applyCrop, busy }} />}
         {tab === 'settings' && <SettingsScreen products={products} clearExportCache={clearExportCache} resetFilters={resetFilters} />}
       </View>
@@ -425,7 +475,7 @@ function CatalogScreen(props: any) {
     </View>
     <View style={styles.panel}><Text style={styles.panelTitle}>بحث وتنظيم الكتالوج</Text><TextInput style={styles.input} placeholder="ابحث بالاسم أو التصنيف أو الملاحظات" placeholderTextColor="#73798a" value={props.searchQuery} onChangeText={props.setSearchQuery} /><View style={styles.twoInputs}><TextInput style={[styles.input, styles.halfInput]} placeholder="من سعر" placeholderTextColor="#73798a" keyboardType="decimal-pad" value={props.minPriceFilter} onChangeText={props.setMinPriceFilter} /><TextInput style={[styles.input, styles.halfInput]} placeholder="أقل من سعر" placeholderTextColor="#73798a" keyboardType="decimal-pad" value={props.maxPriceFilter} onChangeText={props.setMaxPriceFilter} /></View><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>{props.categories.map((category: string) => <Pressable key={category} style={[styles.chip, props.categoryFilter === category && styles.chipActive]} onPress={() => props.setCategoryFilter(category)}><Text style={styles.chipText}>{category}</Text></Pressable>)}</ScrollView></View>
     <View style={styles.rowBetween}><Text style={styles.sectionTitle}>المنتجات ({props.visibleProducts.length}/{props.products.length})</Text><Pressable onPress={() => props.exportPdf(false, false)}><Text style={styles.link}>PDF صور</Text></Pressable></View>
-    <View style={styles.exportRow}><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(false, true)}><Text style={styles.secondaryText}>جدول PDF</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportInvoice}><Text style={styles.secondaryText}>فاتورة</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportCsv}><Text style={styles.secondaryText}>CSV / Excel</Text></Pressable><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(true, false)}><Text style={styles.secondaryText}>المعتمد</Text></Pressable></View>
+    <View style={styles.exportRow}><Pressable style={styles.secondarySmall} onPress={props.exportTemplateXlsx}><Text style={styles.secondaryText}>Excel القالب</Text></Pressable><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(false, true)}><Text style={styles.secondaryText}>جدول PDF</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportInvoice}><Text style={styles.secondaryText}>فاتورة</Text></Pressable><Pressable style={styles.secondarySmall} onPress={props.exportCsv}><Text style={styles.secondaryText}>CSV</Text></Pressable><Pressable style={styles.secondarySmall} onPress={() => props.exportPdf(true, false)}><Text style={styles.secondaryText}>المعتمد</Text></Pressable></View>
     {props.selectedProductIds.length > 0 && <View style={styles.bulkBar}><Text style={styles.bulkText}>تم تحديد {props.selectedProductIds.length}</Text><Pressable onPress={props.bulkApprove}><Text style={styles.approved}>اعتماد الكل</Text></Pressable><Pressable onPress={props.bulkDelete}><Text style={styles.delete}>حذف الكل</Text></Pressable></View>}
     {props.visibleProducts.map((item: Product) => <View style={[styles.product, props.selectedProductIds.includes(item.id) && styles.productSelected]} key={item.id}><Pressable style={styles.selectBox} onPress={() => props.toggleSelected(item.id)}><Text style={props.selectedProductIds.includes(item.id) ? styles.selectedMark : styles.action}>{props.selectedProductIds.includes(item.id) ? '✓' : '○'}</Text></Pressable><Image source={{ uri: item.imageUri }} style={styles.productImage} /><View style={styles.productInfo}><Text style={styles.productName}>{item.name}</Text><Text style={styles.price}>{item.price || 'السعر عند الطلب'} جنيه {item.piecePrice ? `• القطعة ${item.piecePrice}` : ''}</Text><Text style={styles.productNotes} numberOfLines={2}>{item.category || 'أخرى'} • {item.packCount || '1'} عبوة • {item.cartonCount || '1'} كرتونة{item.notes ? ` • ${item.notes}` : ''}</Text><View style={styles.actions}><Pressable onPress={() => props.toggleApproved(item.id)}><Text style={item.approved ? styles.approved : styles.action}>{item.approved ? '✓ معتمد' : 'اعتماد'}</Text></Pressable><Pressable onPress={() => props.editProduct(item)}><Text style={styles.link}>تعديل</Text></Pressable><Pressable onPress={() => props.shareProduct(item)}><Text style={styles.link}>مشاركة</Text></Pressable><Pressable onPress={() => props.deleteProduct(item.id)}><Text style={styles.delete}>حذف</Text></Pressable></View></View></View>)}
     {!props.visibleProducts.length && <Text style={styles.empty}>{props.products.length ? 'لا توجد نتائج بهذا البحث أو التصنيف.' : 'لسه مفيش منتجات. ابدأ بإضافة أول صورة.'}</Text>}
